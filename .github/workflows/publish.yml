@@ -53,8 +53,10 @@ jobs:
             exit 1
           fi
           if [[ "$latest" == "$TAG" ]]; then
-            gh release download "$TAG" --pattern StreamFlow.apk --dir "$RUNNER_TEMP/existing"
+            gh release download "$TAG" --pattern StreamFlow.apk --pattern update.json --dir "$RUNNER_TEMP/existing"
             cmp StreamFlow.apk "$RUNNER_TEMP/existing/StreamFlow.apk"
+            jq -e --slurp 'length == 2 and .[0] == .[1]' update.json "$RUNNER_TEMP/existing/update.json"
+            gh release edit "$TAG" --latest
           else
             gh release create "$TAG" StreamFlow.apk update.json --target main --latest \
               --title "StreamFlow ${TAG#v}" --notes "Signed Android and Fire TV release."
