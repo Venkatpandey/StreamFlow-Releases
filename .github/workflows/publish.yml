@@ -1,0 +1,62 @@
+name: Publish signed Android release
+
+on:
+  push:
+    branches: ['incoming/**']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-stable
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Verify the release certificate and Android identity
+        id: verify
+        run: |
+          set -euo pipefail
+          tag=${GITHUB_REF_NAME#incoming/}
+          tag=${tag%%-*}
+          [[ "$tag" =~ ^v(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]]
+          code=$(( BASH_REMATCH[1]*1000000 + BASH_REMATCH[2]*1000 + BASH_REMATCH[3] ))
+          (( code > 0 && code <= 2100000000 ))
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          cert=$("$tools/apksigner" verify --print-certs StreamFlow.apk | sed -n 's/^Signer #[0-9]* certificate SHA-256 digest: //p')
+          test "$cert" = 'aba0a2b4aca3fe24e02af74186b818fded5b393f522799990392fb87e2af7a96'
+          identity=$("$tools/aapt" dump badging StreamFlow.apk | sed -n '1p')
+          [[ "$identity" == "package: name='com.streamflow.app' versionCode='$code' versionName='${tag#v}' "* ]]
+          size=$(wc -c < StreamFlow.apk)
+          (( size > 0 && size <= 157286400 ))
+          sha=$(sha256sum StreamFlow.apk | cut -d' ' -f1)
+          jq -n --arg version "${tag#v}" --argjson code "$code" --argjson size "$size" --arg sha "$sha" \
+            '{version: $version, versionCode: $code, size: $size, sha256: $sha}' > update.json
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Publish both assets together and advance latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.verify.outputs.tag }}
+        run: |
+          set -euo pipefail
+          latest=$(gh release list --exclude-drafts --exclude-pre-releases --limit 100 --json tagName --jq '.[].tagName' | sort -V | tail -1)
+          if [[ -n "$latest" && "$(printf '%s\n' "$TAG" "$latest" | sort -V | tail -1)" != "$TAG" ]]; then
+            echo "Refusing to replace $latest with $TAG" >&2
+            exit 1
+          fi
+          if [[ "$latest" == "$TAG" ]]; then
+            gh release download "$TAG" --pattern StreamFlow.apk --dir "$RUNNER_TEMP/existing"
+            cmp StreamFlow.apk "$RUNNER_TEMP/existing/StreamFlow.apk"
+          else
+            gh release create "$TAG" StreamFlow.apk update.json --target main --latest \
+              --title "StreamFlow ${TAG#v}" --notes "Signed Android and Fire TV release."
+          fi
+          gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$GITHUB_REF_NAME"
